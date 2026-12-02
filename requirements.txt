@@ -1,0 +1,9 @@
+# Install a CUDA build of PyTorch first: https://pytorch.org/get-started/locally/
+torch
+torchvision
+numpy
+Pillow
+scikit-learn
+matplotlib
+tqdm
+ipywidgets
