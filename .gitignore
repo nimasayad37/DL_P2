@@ -3,3 +3,7 @@ __pycache__/
 .ipynb_checkpoints/
 data/oxford-iiit-pet/
 checkpoints/
+*.pth
+*.pt
+.venv/
+venv/
