@@ -78,7 +78,7 @@ class MultiTaskCNN(AblationCNN):
         resolved_ckpt = None
         if load_pretrained:
             resolved_ckpt = _resolve_checkpoint_path(checkpoint_path)
-            ckpt = torch.load(resolved_ckpt, map_location="cpu")
+            ckpt = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
 
             # Infer dropout from checkpoint if not explicitly overridden
             if dropout is None:
@@ -136,7 +136,7 @@ class MultiTaskCNN(AblationCNN):
         """Load matching encoder (and classifier head if num_classes matches) parameters."""
         if not isinstance(ckpt_or_path, dict):
             source_path = _resolve_checkpoint_path(ckpt_or_path)
-            ckpt = torch.load(source_path, map_location="cpu")
+            ckpt = torch.load(source_path, map_location="cpu", weights_only=False)
         else:
             ckpt = ckpt_or_path
 
