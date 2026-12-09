@@ -6,8 +6,8 @@ Choose them by comparing runs on the validation set.
 import torch
 
 # TODO: choose the batch size and the number of epochs.
-BATCH_SIZE = 32
-NUM_EPOCHS = 10
+BATCH_SIZE = 16
+NUM_EPOCHS = 30
 
 
 
