@@ -163,11 +163,11 @@ class MultiTaskCNN(AblationCNN):
 
     @staticmethod
     def _upsample_and_concat(
-        up_layer: nn.Module, x: torch.Tensor, skip: torch.Tensor
+        up_layer: nn.Module, x: torch.Tensor, skip: torch.Tensor, mode: str = "bilinear"
     ) -> torch.Tensor:
         x = up_layer(x)
         if x.shape[-2:] != skip.shape[-2:]:
-            x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+            x = F.interpolate(x, size=skip.shape[-2:], mode=mode, align_corners=False)
         return torch.cat([x, skip], dim=1)
 
     def forward(self, x: torch.Tensor):
