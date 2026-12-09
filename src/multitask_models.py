@@ -1,25 +1,31 @@
+from __future__ import annotations
+
 from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .classification_models import AblationCNN
+from src.classification_models import AblationCNN
 
 
 class ConvBlock(nn.Module):
-    """
-    UNet decoder block
-
-    The spatial size is unchanged; the channels go from in_channels to out_channels.
-    """
+    """Lightweight depthwise-separable U-Net decoder refinement block."""
 
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
         self.block = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            # Depthwise + pointwise 1
+            nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
             nn.SiLU(inplace=True),
-            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            # Depthwise + pointwise 2
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, groups=out_channels, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
             nn.SiLU(inplace=True),
         )
@@ -29,44 +35,40 @@ class ConvBlock(nn.Module):
 
 
 def _resolve_checkpoint_path(ckpt_path: str | Path | None = None) -> Path:
-    """Resolve the classification checkpoint path across project root, Drive, and cwd."""
-    repo_root = Path(__file__).resolve().parents[1]
-    candidates = []
     if ckpt_path is not None:
-        p = Path(ckpt_path)
-        candidates.extend([p, repo_root / p])
+        candidate = Path(ckpt_path)
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"Classification checkpoint not found at: {candidate}")
 
-    candidates.extend([
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates = [
         repo_root / "checkpoints" / "classification_model_final.pth",
         repo_root / "checkpoints" / "classification_final.pth",
         Path("checkpoints/classification_model_final.pth"),
         Path("checkpoints/classification_final.pth"),
+        Path("../checkpoints/classification_model_final.pth"),
+        Path("../checkpoints/classification_final.pth"),
         Path("/content/drive/MyDrive/DL_P2/checkpoints/classification_model_final.pth"),
         Path("/content/drive/MyDrive/DL_P2_colab/checkpoints/classification_model_final.pth"),
-    ])
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
 
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-
+    searched = "\n  - ".join(str(p) for p in candidates)
     raise FileNotFoundError(
-        "Could not find classification checkpoint. Checked:\n"
-        + "\n".join(f"  - {c}" for c in candidates)
+        "Could not find `classification_model_final.pth`. Searched:\n  - " + searched
     )
 
 
 class MultiTaskCNN(AblationCNN):
-    """
-    AblationCNN (initialized from checkpoints/classification_model_final.pth)
-    + UNet segmentation head (two-headed network).
-
-    forward(x) returns (class_logits [B, num_classes], segmentation_logits [B, 1, H, W]).
-    """
+    """Joint Classification + Segmentation U-Net built on the AblationCNN backbone."""
 
     def __init__(
         self,
         num_classes: int | None = None,
-        checkpoint_path: str | Path | None = "checkpoints/classification_model_final.pth",
+        checkpoint_path: str | Path | None = None,
         load_pretrained: bool = True,
         dropout: float | None = None,
         use_dw_sep: bool = True,
@@ -74,27 +76,25 @@ class MultiTaskCNN(AblationCNN):
         use_silu: bool = True,
         use_se: bool = True,
     ):
-        ckpt = None
-        resolved_ckpt = None
+        resolved_ckpt: Path | None = None
         if load_pretrained:
             resolved_ckpt = _resolve_checkpoint_path(checkpoint_path)
             ckpt = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
 
-            # Infer dropout from checkpoint if not explicitly overridden
-            if dropout is None:
-                saved_dropouts = ckpt.get("dropout_rates", {})
-                dropout = next(iter(saved_dropouts.values()), 0.319)
+            if dropout is None and isinstance(ckpt, dict):
+                saved_cfg = ckpt.get("config", {})
+                if isinstance(saved_cfg, dict) and "dropout" in saved_cfg:
+                    dropout = float(saved_cfg["dropout"])
 
-            # Infer num_classes from checkpoint head if not explicitly provided
             if num_classes is None:
-                state = ckpt.get("model_state_dict", ckpt)
+                state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
                 if "classifier.3.weight" in state:
-                    num_classes = state["classifier.3.weight"].shape[0]
+                    num_classes = int(state["classifier.3.weight"].shape[0])
 
-        if num_classes is None:
-            num_classes = 2
         if dropout is None:
             dropout = 0.319
+        if num_classes is None:
+            num_classes = 2
 
         super().__init__(
             num_classes=num_classes,
@@ -105,96 +105,75 @@ class MultiTaskCNN(AblationCNN):
             use_se=use_se,
         )
 
-        # Encoder feature channels:
-        # f0: 32 (H/2), f1: 64 (H/4), f2: 128 (H/8), f3: 128 (H/16), f4: 256 (H/32), f5: 256 (H/64)
-        self.up5 = nn.ConvTranspose2d(256, 256, kernel_size=2, stride=2)
-        self.dec5 = ConvBlock(256 + 256, 256)
+        # 5 U-Net decoder stages (one ConvBlock per encoder skip connection f4..f0)
+        # Encoder channels: f0=32 (112x112), f1=64 (56x56), f2=128 (28x28), f3=128 (14x14), f4=256 (7x7), f5=256 (3x3)
+        self.dec5 = ConvBlock(256 + 256, 128)  # 3x3 -> 7x7 + f4
+        self.dec4 = ConvBlock(128 + 128, 128)  # 7x7 -> 14x14 + f3
+        self.dec3 = ConvBlock(128 + 128, 64)   # 14x14 -> 28x28 + f2
+        self.dec2 = ConvBlock(64 + 64, 32)     # 28x28 -> 56x56 + f1
+        self.dec1 = ConvBlock(32 + 32, 16)     # 56x56 -> 112x112 + f0
 
-        self.up4 = nn.ConvTranspose2d(256, 128, kernel_size=2, stride=2)
-        self.dec4 = ConvBlock(128 + 128, 128)
-
-        self.up3 = nn.ConvTranspose2d(128, 128, kernel_size=2, stride=2)
-        self.dec3 = ConvBlock(128 + 128, 128)
-
-        self.up2 = nn.ConvTranspose2d(128, 64, kernel_size=2, stride=2)
-        self.dec2 = ConvBlock(64 + 64, 64)
-
-        self.up1 = nn.ConvTranspose2d(64, 32, kernel_size=2, stride=2)
-        self.dec1 = ConvBlock(32 + 32, 32)
-
-        self.up0 = nn.ConvTranspose2d(32, 16, kernel_size=2, stride=2)
-        self.dec0 = ConvBlock(16, 16)
-
+        # Final output layers after 112x112 -> 224x224 upsampling (one 3x3 conv + one 1x1 conv)
+        self.seg_refine = nn.Conv2d(16, 16, kernel_size=3, padding=1, bias=False)
+        self.seg_bn = nn.BatchNorm2d(16)
+        self.seg_act = nn.SiLU(inplace=True)
         self.seg_head = nn.Conv2d(16, 1, kernel_size=1)
 
-        if ckpt is not None:
-            self.load_classification_checkpoint(ckpt, source_path=resolved_ckpt)
+        if resolved_ckpt is not None:
+            self.load_classification_checkpoint(resolved_ckpt)
 
-    def load_classification_checkpoint(
-        self, ckpt_or_path: dict | str | Path, source_path: Path | None = None
-    ) -> None:
-        """Load matching encoder (and classifier head if num_classes matches) parameters."""
-        if not isinstance(ckpt_or_path, dict):
-            source_path = _resolve_checkpoint_path(ckpt_or_path)
-            ckpt = torch.load(source_path, map_location="cpu", weights_only=False)
-        else:
-            ckpt = ckpt_or_path
+    def load_classification_checkpoint(self, checkpoint_path: str | Path | None = None) -> None:
+        source_path = _resolve_checkpoint_path(checkpoint_path)
+        ckpt = torch.load(source_path, map_location="cpu", weights_only=False)
+        state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
 
-        raw_state = ckpt.get("model_state_dict", ckpt)
-        own_state = self.state_dict()
-
-        compatible_state = {}
+        model_state = self.state_dict()
+        loaded_keys = []
         skipped_keys = []
-        for k, v in raw_state.items():
-            if k in own_state and own_state[k].shape == v.shape:
-                compatible_state[k] = v
-            else:
-                skipped_keys.append(k)
 
-        self.load_state_dict(compatible_state, strict=False)
-        best_f1 = ckpt.get("best_val_f1", None)
-        f1_str = f" (best_val_f1={best_f1:.4f})" if isinstance(best_f1, (int, float)) else ""
+        for key, value in state.items():
+            if key in model_state and model_state[key].shape == value.shape:
+                model_state[key] = value
+                loaded_keys.append(key)
+            else:
+                skipped_keys.append(key)
+
+        self.load_state_dict(model_state)
+        best_f1 = ckpt.get("best_val_f1") if isinstance(ckpt, dict) else None
+        f1_info = f" (best_val_f1={best_f1:.4f})" if isinstance(best_f1, (int, float)) else ""
         print(
-            f"[MultiTaskCNN] Loaded {len(compatible_state)} parameter tensors from "
-            f"{source_path or 'checkpoint'}{f1_str}. "
-            f"Skipped mismatched keys: {skipped_keys}",
-            flush=True,
+            f"[MultiTaskCNN] Loaded {len(loaded_keys)} parameter tensors from {source_path}{f1_info}. "
+            f"Skipped mismatched keys: {skipped_keys}"
         )
 
     @staticmethod
-    def _upsample_and_concat(
-        up_layer: nn.Module, x: torch.Tensor, skip: torch.Tensor, mode: str = "bilinear"
-    ) -> torch.Tensor:
-        x = up_layer(x)
-        if x.shape[-2:] != skip.shape[-2:]:
-            x = F.interpolate(x, size=skip.shape[-2:], mode=mode, align_corners=False)
+    def _upsample_and_concat(x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
         return torch.cat([x, skip], dim=1)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         input_size = x.shape[-2:]
 
-        # 1. Encoder forward pass (tap each of the 6 AblationCNN blocks)
-        f0 = self.features[0](x)   # [B, 32, 112, 112]
-        f1 = self.features[1](f0)  # [B, 64, 56, 56]
-        f2 = self.features[2](f1)  # [B, 128, 28, 28]
-        f3 = self.features[3](f2)  # [B, 128, 14, 14]
-        f4 = self.features[4](f3)  # [B, 256, 7, 7]
-        f5 = self.features[5](f4)  # [B, 256, 3, 3]
+        # Shared encoder
+        f0 = self.features[0](x)    # [B, 32, 112, 112]
+        f1 = self.features[1](f0)   # [B, 64, 56, 56]
+        f2 = self.features[2](f1)   # [B, 128, 28, 28]
+        f3 = self.features[3](f2)   # [B, 128, 14, 14]
+        f4 = self.features[4](f3)   # [B, 256, 7, 7]
+        f5 = self.features[5](f4)   # [B, 256, 3, 3]
 
-        # 2. Classification head
+        # Classification head
         class_logits = self.classifier(f5)
 
-        # 3. U-Net decoder with skip connections
-        d5 = self.dec5(self._upsample_and_concat(self.up5, f5, f4))  # [B, 256, 7, 7]
-        d4 = self.dec4(self._upsample_and_concat(self.up4, d5, f3))  # [B, 128, 14, 14]
-        d3 = self.dec3(self._upsample_and_concat(self.up3, d4, f2))  # [B, 128, 28, 28]
-        d2 = self.dec2(self._upsample_and_concat(self.up2, d3, f1))  # [B, 64, 56, 56]
-        d1 = self.dec1(self._upsample_and_concat(self.up1, d2, f0))  # [B, 32, 112, 112]
+        # U-Net segmentation decoder
+        d5 = self.dec5(self._upsample_and_concat(f5, f4))  # [B, 128, 7, 7]
+        d4 = self.dec4(self._upsample_and_concat(d5, f3))  # [B, 128, 14, 14]
+        d3 = self.dec3(self._upsample_and_concat(d4, f2))  # [B, 64, 28, 28]
+        d2 = self.dec2(self._upsample_and_concat(d3, f1))  # [B, 32, 56, 56]
+        d1 = self.dec1(self._upsample_and_concat(d2, f0))  # [B, 16, 112, 112]
 
-        d0 = self.up0(d1)
-        if d0.shape[-2:] != input_size:
-            d0 = F.interpolate(d0, size=input_size, mode="bilinear", align_corners=False)
-        d0 = self.dec0(d0)  # [B, 16, 224, 224]
-
+        d0 = F.interpolate(d1, size=input_size, mode="bilinear", align_corners=False)  # [B, 16, 224, 224]
+        d0 = self.seg_act(self.seg_bn(self.seg_refine(d0)))
         seg_logits = self.seg_head(d0)  # [B, 1, 224, 224]
+
         return class_logits, seg_logits
