@@ -5,7 +5,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.classification_models import AblationCNN
+try:
+    from src.classification_models import AblationCNN
+except ImportError:
+    from classification_models import AblationCNN
 
 
 class ConvBlock(nn.Module):
