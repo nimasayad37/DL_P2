@@ -265,11 +265,12 @@ class AttentionMultiTaskCNN(MultiTaskCNN):
         )
 
         # Attention gates matching (gate_channels, skip_channels) at each decoder stage
-        self.att5 = AttentionGate(gate_channels=256, skip_channels=256)  # g=f5, x=f4 (7x7)
-        self.att4 = AttentionGate(gate_channels=128, skip_channels=128)  # g=d5, x=f3 (14x14)
-        self.att3 = AttentionGate(gate_channels=128, skip_channels=128)  # g=d4, x=f2 (28x28)
-        self.att2 = AttentionGate(gate_channels=64, skip_channels=64)    # g=d3, x=f1 (56x56)
-        self.att1 = AttentionGate(gate_channels=32, skip_channels=32)    # g=d2, x=f0 (112x112)
+        # Attach gates onto dec5..dec1 so inside_blocks includes their 1x1 convs
+        self.dec5.att = AttentionGate(gate_channels=256, skip_channels=256)
+        self.dec4.att = AttentionGate(gate_channels=128, skip_channels=128)
+        self.dec3.att = AttentionGate(gate_channels=128, skip_channels=128)
+        self.dec2.att = AttentionGate(gate_channels=64, skip_channels=64)
+        self.dec1.att = AttentionGate(gate_channels=32, skip_channels=32)
 
     def _gate_upsample_and_concat(
         self, gate: torch.Tensor, skip: torch.Tensor, att_module: AttentionGate
@@ -293,11 +294,12 @@ class AttentionMultiTaskCNN(MultiTaskCNN):
         class_logits = self.classifier(f5)
 
         # Attention-gated U-Net segmentation decoder
-        d5 = self.dec5(self._gate_upsample_and_concat(f5, f4, self.att5))
-        d4 = self.dec4(self._gate_upsample_and_concat(d5, f3, self.att4))
-        d3 = self.dec3(self._gate_upsample_and_concat(d4, f2, self.att3))
-        d2 = self.dec2(self._gate_upsample_and_concat(d3, f1, self.att2))
-        d1 = self.dec1(self._gate_upsample_and_concat(d2, f0, self.att1))
+        d5 = self.dec5(self._gate_upsample_and_concat(f5, f4, self.dec5.att5))
+        d4 = self.dec4(self._gate_upsample_and_concat(d5, f3, self.dec4.att4))
+        d3 = self.dec3(self._gate_upsample_and_concat(d4, f2, self.dec3.att3))
+        d2 = self.dec2(self._gate_upsample_and_concat(d3, f1, self.dec2.att2))
+        d1 = self.dec1(self._gate_upsample_and_concat(d2, f0, self.dec1.att1))
+        
 
         d0 = F.interpolate(d1, size=input_size, mode="bilinear", align_corners=False)
         d0 = self.seg_act(self.seg_bn(self.seg_refine(d0)))
