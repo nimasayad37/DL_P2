@@ -6,10 +6,36 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from src.classification_models import AblationCNN
+    import src.classification_models as _cls_mod
 except ImportError:
-    from classification_models import AblationCNN
+    import classification_models as _cls_mod
 
+AblationCNN = _cls_mod.AblationCNN
+_BaseConvBlock = getattr(_cls_mod, "ConvBlock", nn.Module)
+
+
+class ConvBlock(_BaseConvBlock):
+    """Lightweight depthwise-separable U-Net decoder refinement block."""
+
+    def __init__(self, in_channels: int, out_channels: int):
+        nn.Module.__init__(self)
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size=3, padding=1, groups=in_channels, bias=False),
+            nn.BatchNorm2d(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, groups=out_channels, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.SiLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
 
 class ConvBlock(nn.Module):
     """Lightweight depthwise-separable U-Net decoder refinement block."""
