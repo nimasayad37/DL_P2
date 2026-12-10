@@ -180,3 +180,101 @@ class MultiTaskCNN(AblationCNN):
         seg_logits = self.seg_head(d0)  # [B, 1, 224, 224]
 
         return class_logits, seg_logits
+
+class AttentionGate(nn.Module):
+    """Attention gate for U-Net skip connections."""
+
+    def __init__(self, gate_channels: int, skip_channels: int, inter_channels: int | None = None):
+        super().__init__()
+        if inter_channels is None:
+            inter_channels = max(skip_channels // 2, 8)
+
+        self.W_g = nn.Sequential(
+            nn.Conv2d(gate_channels, inter_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(inter_channels),
+        )
+        self.W_x = nn.Sequential(
+            nn.Conv2d(skip_channels, inter_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(inter_channels),
+        )
+        self.psi = nn.Sequential(
+            nn.Conv2d(inter_channels, 1, kernel_size=1, bias=True),
+            nn.BatchNorm2d(1),
+            nn.Sigmoid(),
+        )
+        self.act = nn.SiLU(inplace=True)
+    def forward(self, g: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """
+        g: gating signal from coarser decoder stage [B, gate_channels, H_g, W_g]
+        x: skip connection from encoder [B, skip_channels, H_x, W_x]
+        """
+        g_up = F.interpolate(g, size=x.shape[-2:], mode="bilinear", align_corners=False)
+        attn = self.psi(self.act(self.W_g(g_up) + self.W_x(x)))
+
+        return x * attn
+
+class AttentionMultiTaskCNN(MultiTaskCNN):
+    """MultiTaskCNN with Attention Gates on every encoder-decoder skip connection."""
+
+    def __init__(
+        self,
+        num_classes: int | None = None,
+        checkpoint_path: str | Path | None = None,
+        load_pretrained: bool = True,
+        dropout: float | None = None,
+        use_dw_sep: bool = True,
+        use_residual: bool = True,
+        use_silu: bool = True,
+        use_se: bool = True,
+    ):
+        super().__init__(
+            num_classes=num_classes,
+            checkpoint_path=checkpoint_path,
+            load_pretrained=load_pretrained,
+            dropout=dropout,
+            use_dw_sep=use_dw_sep,
+            use_residual=use_residual,
+            use_silu=use_silu,
+            use_se=use_se,
+        )
+
+        # Attention gates matching (gate_channels, skip_channels) at each decoder stage
+        self.att5 = AttentionGate(gate_channels=256, skip_channels=256)  # g=f5, x=f4 (7x7)
+        self.att4 = AttentionGate(gate_channels=128, skip_channels=128)  # g=d5, x=f3 (14x14)
+        self.att3 = AttentionGate(gate_channels=128, skip_channels=128)  # g=d4, x=f2 (28x28)
+        self.att2 = AttentionGate(gate_channels=64, skip_channels=64)    # g=d3, x=f1 (56x56)
+        self.att1 = AttentionGate(gate_channels=32, skip_channels=32)    # g=d2, x=f0 (112x112)
+
+    def _gate_upsample_and_concat(
+        self, gate: torch.Tensor, skip: torch.Tensor, att_module: AttentionGate
+    ) -> torch.Tensor:
+        gated_skip = att_module(gate, skip)
+        gate_up = F.interpolate(gate, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return torch.cat([gate_up, gated_skip], dim=1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        input_size = x.shape[-2:]
+
+        # Identical shared encoder
+        f0 = self.features[0](x)
+        f1 = self.features[1](f0)
+        f2 = self.features[2](f1)
+        f3 = self.features[3](f2)
+        f4 = self.features[4](f3)
+        f5 = self.features[5](f4)
+
+        # Classification head
+        class_logits = self.classifier(f5)
+
+        # Attention-gated U-Net segmentation decoder
+        d5 = self.dec5(self._gate_upsample_and_concat(f5, f4, self.att5))
+        d4 = self.dec4(self._gate_upsample_and_concat(d5, f3, self.att4))
+        d3 = self.dec3(self._gate_upsample_and_concat(d4, f2, self.att3))
+        d2 = self.dec2(self._gate_upsample_and_concat(d3, f1, self.att2))
+        d1 = self.dec1(self._gate_upsample_and_concat(d2, f0, self.att1))
+
+        d0 = F.interpolate(d1, size=input_size, mode="bilinear", align_corners=False)
+        d0 = self.seg_act(self.seg_bn(self.seg_refine(d0)))
+        seg_logits = self.seg_head(d0)
+
+        return class_logits, seg_logits
