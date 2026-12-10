@@ -294,12 +294,12 @@ class AttentionMultiTaskCNN(MultiTaskCNN):
         class_logits = self.classifier(f5)
 
         # Attention-gated U-Net segmentation decoder
-        d5 = self.dec5(self._gate_upsample_and_concat(f5, f4, self.dec5.att5))
-        d4 = self.dec4(self._gate_upsample_and_concat(d5, f3, self.dec4.att4))
-        d3 = self.dec3(self._gate_upsample_and_concat(d4, f2, self.dec3.att3))
-        d2 = self.dec2(self._gate_upsample_and_concat(d3, f1, self.dec2.att2))
-        d1 = self.dec1(self._gate_upsample_and_concat(d2, f0, self.dec1.att1))
-        
+        d5 = self.dec5(self._gate_upsample_and_concat(f5, f4, self.dec5.att))
+        d4 = self.dec4(self._gate_upsample_and_concat(d5, f3, self.dec4.att))
+        d3 = self.dec3(self._gate_upsample_and_concat(d4, f2, self.dec3.att))
+        d2 = self.dec2(self._gate_upsample_and_concat(d3, f1, self.dec2.att))
+        d1 = self.dec1(self._gate_upsample_and_concat(d2, f0, self.dec1.att))
+
 
         d0 = F.interpolate(d1, size=input_size, mode="bilinear", align_corners=False)
         d0 = self.seg_act(self.seg_bn(self.seg_refine(d0)))
