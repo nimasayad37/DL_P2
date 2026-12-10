@@ -187,7 +187,7 @@ class AttentionGate(nn.Module):
     def __init__(self, gate_channels: int, skip_channels: int, inter_channels: int | None = None):
         super().__init__()
         if inter_channels is None:
-            inter_channels = max(skip_channels // 2, 8)
+            inter_channels = max(skip_channels // 4, 8)
 
         self.W_g = nn.Sequential(
             nn.Conv2d(gate_channels, inter_channels, kernel_size=1, bias=False),
